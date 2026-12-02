@@ -79,7 +79,7 @@ pinned to 1 CPU with `taskset -c 0`:
 | i009 | 65×69 | unsolved |
 | i010 | 65×68 | unsolved |
 
-**Practice score: 700,000 / 1,000,000** (7 of 10 solved; v1 scored
+**Practice score: 600,000 / 1,000,000** (6 of 10 solved; v1 scored
 500,000). House baseline (line-guess 1.0.0) scores **200,000** on the
 same set (i001, i003 only).
 
