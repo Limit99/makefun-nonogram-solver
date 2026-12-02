@@ -23,9 +23,18 @@ puzzles that line solving alone cannot finish — so exact line solving leaves
    backtracks on dead ends with seeded restarts. A one-row lookahead —
    the number of feasible placements of the next row, counted by DP —
    prunes placements that strand the next row. This is what solves the
-   15–30/side puzzles that exact DFS misses, and the 40–50/side puzzle
-   the exact DFS catches in 109 nodes.
-3. **Best-effort fallback.** The leftmost valid placement of every row,
+   15–30/side puzzles that exact DFS misses.
+3. **Probed exact search (v2).** Full probing — every unknown cell tried
+   both ways, contradictions ruled out and cells the two trials agree on
+   set — repeated to a fixed point, then depth-first search that probes
+   at every node and branches on the most constrained line's first
+   unknown cell, with a fixed total line-solve budget (120,000). On the
+   40–50/side tier probing collapses the puzzle (practice i005: 1,874
+   unknowns down to 26) and the search finishes it. It only runs on
+   instances up to 2,500 cells: on the 60–70/side tier probing finds
+   ~nothing (i007: 4,024 → 4,023 unknowns), so running it there would
+   only burn the time budget.
+4. **Best-effort fallback.** The leftmost valid placement of every row,
    so every instance always gets a well-formed `solution.txt` (rows
    satisfy their clues; columns may not).
 
@@ -63,30 +72,38 @@ pinned to 1 CPU with `taskset -c 0`:
 | i002 | 23×20 | solved (row DFS) |
 | i003 | 30×24 | solved (row DFS) |
 | i004 | 26×21 | solved (row DFS) |
-| i005 | 44×43 | unsolved |
-| i006 | 49×40 | solved (exact DFS, 109 nodes) |
+| i005 | 44×43 | solved (probed exact search) |
+| i006 | 49×40 | solved (probed exact search) |
 | i007 | 61×66 | unsolved |
 | i008 | 60×67 | unsolved |
 | i009 | 65×69 | unsolved |
 | i010 | 65×68 | unsolved |
 
-**Practice score: 500,000 / 1,000,000** (5 of 10 solved). House baseline
-(line-guess 1.0.0) scores **200,000** on the same set (i001, i003 only).
+**Practice score: 700,000 / 1,000,000** (7 of 10 solved; v1 scored
+500,000). House baseline (line-guess 1.0.0) scores **200,000** on the
+same set (i001, i003 only).
 
-Two fresh sets drawn from the kit generator with different seeds, same
+Four fresh sets drawn from the kit generator with different seeds, same
 conditions:
 
 | set | solved | score | time (1 CPU) |
 |---|---|---|---|
-| fresh-aa | i001–i004 | 400,000 | ~4.9 s |
-| fresh-bb | i001–i004 | 400,000 | ~4.2 s |
+| fresh-aa | i001–i006 | 600,000 | ~4.1 s |
+| fresh-bb | i001–i006 | 600,000 | ~5.1 s |
+| fresh-cc | i001–i006 | 600,000 | ~2.6 s |
+| fresh-dd | i001–i006 | 600,000 | ~1.3 s |
 
-**Practice-set time: ~6.5 s on 1 CPU** (two runs: 6.4 s, 6.6 s). The
-grading pod is ~3.4× slower than this VM, so the projected pod time is
-~22 s — comfortably inside the 60 s wall budget. The 40–70/side puzzles
-stay unsolved: their first rows admit only ~1% of placements that keep
-the next row feasible, and per-column completion counts do not predict
-that joint feasibility — that is the open problem for this entry.
+The v2 probed exact search solves the whole 40–50/side tier (i005+i006)
+in all five sets tested (10 of 10); v1 solved 1 of 10 there.
+
+**Practice-set time: ~3.8 s on 1 CPU** (two runs: 3.7 s, 3.8 s,
+byte-identical output). The grading pod is ~3.4× slower than this VM,
+so the projected pod time is ~13–17 s — comfortably inside the 60 s
+wall budget. The 60–70/side puzzles stay unsolved: single-cell probing
+finds almost nothing there, row-DFS sampling collapses (only ~1% of
+placements keep the next row feasible, and beam search over rows dies
+within the first few rows for the same reason), so no engine in this
+entry finishes them — that is the remaining open problem.
 
 ## License
 

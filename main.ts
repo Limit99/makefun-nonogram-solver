@@ -6,26 +6,30 @@
 // and plain depth-first search explodes. So this solver is layered:
 //
 //   1. Exact line solving (forward/backward placement DP) propagated to
-//      a fixed point, with probing and a small bounded DFS for the easy
-//      instances. This alone solves the 15-30/side puzzles.
-//   2. Row DFS (the main engine): places one row at a time. Each column
-//      is a small DFA over its clue, and suffix log-completion counts
-//      say how many ways each column can still finish. Row placements
-//      are sampled weighted by those counts, tried best-first, and the
-//      search backtracks on dead ends, with seeded restarts. A one-row
-//      lookahead (the number of feasible placements of the next row,
-//      counted by DP) prunes placements that strand the next row. This
-//      is what solves the 15-30/side puzzles that exact DFS misses, and
-//      it is the only engine that ever got the 40-70/side puzzles past
-//      the first few rows (it still does not finish them - they stay
-//      the open problem for this entry).
-//   3. Best-effort fallback: the leftmost valid placement of every row,
+//      a fixed point. This alone solves nothing on the big instances.
+//   2. Row DFS: places one row at a time. Each column is a small DFA
+//      over its clue, and suffix log-completion counts say how many ways
+//      each column can still finish. Row placements are sampled weighted
+//      by those counts, tried best-first, and the search backtracks on
+//      dead ends, with seeded restarts and a one-row lookahead. This
+//      solves the 15-30/side puzzles.
+//   3. Probed exact search (the v2 engine): full probing - every unknown
+//      cell tried both ways, contradictions ruled out AND cells the two
+//      trials agree on set - repeated to a fixed point, then depth-first
+//      search that probes at every node and branches on the most
+//      constrained line's first unknown cell. On the 40-50/side tier
+//      probing collapses the puzzle (practice i005: 1874 unknowns down
+//      to 26) and the search finishes it; the 60-70/side tier stays
+//      unsolved (probing finds ~nothing there: i007 4024 -> 4023), so
+//      this engine only runs on instances up to 2500 cells, with a fixed
+//      total line-solve budget.
+//   4. Best-effort fallback: the leftmost valid placement of every row,
 //      so every instance always gets a well-formed solution.txt.
 //
-// Every budget is a fixed count of work (DFS nodes, probe trials,
-// sampled placements) - never wall-clock time - and every random draw
-// comes from a xoshiro128** stream seeded by a hash of the puzzle text
-// itself, so two runs on the same set produce byte-identical output.
+// Every budget is a fixed count of work (DFS nodes, probe trials, line
+// solves, sampled placements) - never wall-clock time - and every random
+// draw comes from a xoshiro128** stream seeded by a hash of the puzzle
+// text itself, so two runs on the same set produce byte-identical output.
 // Instances are attempted smallest-first, and every instance always
 // gets a well-formed solution.txt (the best grid seen, solved or not).
 //
@@ -201,39 +205,6 @@ function lineDeduce(line, clue, out) {
   return true;
 }
 
-// Count the placements of `clue` consistent with `line`, stopping at cap.
-// Used to pick the most constrained line to branch on.
-function countPlacements(line, clue, cap) {
-  const L = line.length;
-  const k = clue.length;
-  let count = 0;
-  const minStart = new Int32Array(k + 1);
-  for (let j = 1; j <= k; j++) minStart[j] = minStart[j - 1] + clue[j - 1] + 1;
-  const place = (j, from) => {
-    if (count >= cap) return;
-    if (j === k) {
-      for (let i = from; i < L; i++) if (line[i] === FILLED) return;
-      count++;
-      return;
-    }
-    const len = clue[j];
-    let maxStart = L - len;
-    for (let t = j + 1; t < k; t++) maxStart -= clue[t] + 1;
-    for (let s = Math.max(from, minStart[j]); s <= maxStart; s++) {
-      let ok = true;
-      for (let i = from; i < s; i++) if (line[i] === FILLED) { ok = false; break; }
-      if (!ok) break; // any later start keeps this filled cell in the gap
-      for (let i = s; i < s + len; i++) if (line[i] === EMPTY) { ok = false; break; }
-      if (!ok) continue;
-      if (j + 1 < k && s + len < L && line[s + len] === FILLED) continue;
-      place(j + 1, s + len + 1);
-      if (count >= cap) return;
-    }
-  };
-  place(0, 0);
-  return count;
-}
-
 // ---------------------------------------------------------------------------
 // Propagation to a fixed point, verification, probing, DFS
 // ---------------------------------------------------------------------------
@@ -243,7 +214,7 @@ function countPlacements(line, clue, cap) {
 // cell left and every line consistent), 'stuck', or 'contradiction'.
 // rowDirty/colDirty may be null (everything dirty) or Uint8Arrays marking
 // the lines to start from; they are consumed in place.
-function propagate(puzzle, grid, rowDirty, colDirty) {
+function propagate(puzzle, grid, rowDirty, colDirty, work) {
   const { width: W, height: H, rows, cols } = puzzle;
   const rd = rowDirty ?? new Uint8Array(H).fill(1);
   const cd = colDirty ?? new Uint8Array(W).fill(1);
@@ -251,6 +222,14 @@ function propagate(puzzle, grid, rowDirty, colDirty) {
   const rowOut = new Int8Array(W);
   const colBuf = new Int8Array(H);
   const colOut = new Int8Array(H);
+  // `work` ({used, cap}) counts line solves, like the kit: when the cap is
+  // hit the propagation stops and reports 'stuck', as the kit's lineSolve
+  // does. Without it the budget is unbounded (the old behaviour).
+  const spend = () => {
+    if (!work) return false;
+    work.used++;
+    return work.used > work.cap;
+  };
   for (;;) {
     let changed = false;
     for (let y = 0; y < H; y++) {
@@ -262,6 +241,7 @@ function propagate(puzzle, grid, rowDirty, colDirty) {
         if (rowBuf[x] === UNKNOWN) unknown++;
       }
       if (unknown === 0) continue;
+      if (spend()) return 'stuck';
       if (!lineDeduce(rowBuf, rows[y], rowOut)) return 'contradiction';
       for (let x = 0; x < W; x++) {
         if (rowOut[x] !== rowBuf[x]) {
@@ -280,6 +260,7 @@ function propagate(puzzle, grid, rowDirty, colDirty) {
         if (colBuf[y] === UNKNOWN) unknown++;
       }
       if (unknown === 0) continue;
+      if (spend()) return 'stuck';
       if (!lineDeduce(colBuf, cols[x], colOut)) return 'contradiction';
       for (let y = 0; y < H; y++) {
         if (colOut[y] !== colBuf[y]) {
@@ -319,111 +300,111 @@ function verifyGrid(puzzle, grid) {
   return true;
 }
 
-// Probing: try single unknown cells both ways on the most constrained
-// line; a value that contradicts on a dirty-only propagation proves the
-// opposite value. Returns 'solved', 'stuck', or 'contradiction'.
-// `trials` counts the trial propagations spent (a fixed work budget).
-function probe(puzzle, grid, trials) {
+// Probing (kit-style, the v2 engine): line solving, then EVERY unknown
+// cell tried both ways. A value that contradicts is ruled out (the other
+// value is set, with the whole trial grid); cells the two trials AGREE
+// on are set as well. Passes repeat until nothing moves. `budget` caps
+// the line solves spent, counted like the kit (one per line solve), in a
+// single shared counter - a truncated pass wastes its work, so the budget
+// must cover a full pass to pay off. Returns {status, work}.
+// The v1 probe only tried cells of the single most constrained line and
+// only used contradictions; on the 40-50 tier it barely moved, while this
+// one collapses practice i005 from 1874 unknowns to 26 (measured).
+function probe(puzzle, grid, budget) {
   const { width: W, height: H } = puzzle;
-  let left = trials;
-  for (;;) {
-    const st = propagate(puzzle, grid, null, null);
-    if (st !== 'stuck') return { status: st, trialsLeft: left };
-    let bestLine = null;
-    let bestCount = 9;
-    const lineBuf = new Int8Array(Math.max(W, H));
-    const scan = (isRow, idx, clue, len) => {
-      if (bestCount <= 2) return;
-      for (let i = 0; i < len; i++) lineBuf[i] = isRow ? grid[idx * W + i] : grid[i * W + idx];
-      let unk = 0;
-      for (let i = 0; i < len; i++) if (lineBuf[i] === UNKNOWN) unk++;
-      if (unk === 0) return;
-      const n = countPlacements(lineBuf.subarray(0, len), clue, 8);
-      if (n > 1 && n < bestCount) { bestCount = n; bestLine = { isRow, idx, len }; }
-    };
-    for (let y = 0; y < H; y++) scan(true, y, puzzle.rows[y], W);
-    for (let x = 0; x < W; x++) scan(false, x, puzzle.cols[x], H);
-    if (!bestLine) return { status: 'stuck', trialsLeft: left };
-    let moved = false;
-    const cells = [];
-    for (let i = 0; i < bestLine.len; i++) {
-      const cell = bestLine.isRow ? bestLine.idx * W + i : i * W + bestLine.idx;
-      if (grid[cell] === UNKNOWN) cells.push(cell);
-    }
-    for (const cell of cells) {
+  const work = { used: 0, cap: budget };
+  const st0 = propagate(puzzle, grid, null, null, work);
+  if (st0 !== 'stuck') return { status: st0, work: work.used };
+  const trial = (cell, value) => {
+    const g = grid.slice();
+    g[cell] = value;
+    const rd = new Uint8Array(H);
+    const cd = new Uint8Array(W);
+    rd[(cell / W) | 0] = 1;
+    cd[cell % W] = 1;
+    const st = propagate(puzzle, g, rd, cd, work);
+    return { grid: g, status: st };
+  };
+  for (let moved = true; moved;) {
+    moved = false;
+    for (let cell = 0; cell < grid.length; cell++) {
       if (grid[cell] !== UNKNOWN) continue;
-      if (left <= 0) return { status: 'stuck', trialsLeft: 0 };
-      let proved = 0;
-      for (const v of [FILLED, EMPTY]) {
-        const trial = grid.slice();
-        trial[cell] = v;
-        const rd = new Uint8Array(H);
-        const cd = new Uint8Array(W);
-        rd[(cell / W) | 0] = 1;
-        cd[cell % W] = 1;
-        const s = propagate(puzzle, trial, rd, cd);
-        left--;
-        if (s === 'solved') { grid.set(trial); return { status: 'solved', trialsLeft: left }; }
-        if (s === 'contradiction') { proved = v === FILLED ? EMPTY : FILLED; break; }
+      const a = trial(cell, FILLED);
+      if (a.status === 'solved') { grid.set(a.grid); return { status: 'solved', work: work.used }; }
+      const b = trial(cell, EMPTY);
+      if (work.used > budget) return { status: 'stuck', work: work.used };
+      if (b.status === 'solved' && a.status === 'contradiction') { grid.set(b.grid); return { status: 'solved', work: work.used }; }
+      if (a.status === 'contradiction' && b.status === 'contradiction') return { status: 'contradiction', work: work.used };
+      let changed = false;
+      if (a.status === 'contradiction') { grid.set(b.grid); changed = true; }
+      else if (b.status === 'contradiction') { grid.set(a.grid); changed = true; }
+      else {
+        for (let i = 0; i < grid.length; i++) {
+          if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) { grid[i] = a.grid[i]; changed = true; }
+        }
+        if (changed) {
+          const s = propagate(puzzle, grid, null, null, work);
+          if (s !== 'stuck') return { status: s, work: work.used };
+        }
       }
-      if (proved) {
-        grid[cell] = proved;
-        moved = true;
-        break; // re-propagate, then re-pick the most constrained line
-      }
+      if (changed) moved = true;
     }
-    if (!moved) return { status: 'stuck', trialsLeft: left };
   }
+  return { status: 'stuck', work: work.used };
 }
 
-// Bounded depth-first search: propagate, probe once at the root, then
-// branch on one cell of the line with the fewest consistent placements,
-// FILLED first, then EMPTY. Each recursive call is one node against the
-// fixed node budget; exhausting it stops the search deterministically.
-function solveExact(puzzle, nodeBudget, probeTrials) {
+// The unknown cell to branch on: the first unknown cell of the line with
+// the fewest unknown cells (rows scanned first, then columns).
+function branchCell(puzzle, grid) {
   const { width: W, height: H } = puzzle;
-  const state = { nodesLeft: nodeBudget };
-  const dfs = (g, depth) => {
-    if (state.nodesLeft <= 0) return null;
-    state.nodesLeft--;
-    const st = propagate(puzzle, g, null, null);
-    if (st === 'solved') return g;
-    if (st === 'contradiction') return null;
-    if (depth === 0 && probeTrials > 0) {
-      const pr = probe(puzzle, g, probeTrials);
-      if (pr.status === 'solved') return g;
-      if (pr.status === 'contradiction') return null;
-    }
-    const lineBuf = new Int8Array(Math.max(W, H));
-    let best = null;
-    let bestCount = Infinity;
-    const scan = (isRow, idx, clue, len) => {
-      if (bestCount <= 2) return;
-      for (let i = 0; i < len; i++) lineBuf[i] = isRow ? g[idx * W + i] : g[i * W + idx];
-      let unk = 0;
-      let first = -1;
-      for (let i = 0; i < len; i++) if (lineBuf[i] === UNKNOWN) { unk++; if (first < 0) first = i; }
-      if (unk === 0) return;
-      const n = countPlacements(lineBuf.subarray(0, len), clue, 16);
-      if (n > 1 && n < bestCount) {
-        bestCount = n;
-        best = { cell: isRow ? idx * W + first : first * W + idx };
-      }
-    };
-    for (let y = 0; y < H; y++) scan(true, y, puzzle.rows[y], W);
-    for (let x = 0; x < W; x++) scan(false, x, puzzle.cols[x], H);
-    if (!best) return null;
+  let best = -1;
+  let bestCount = Infinity;
+  for (let y = 0; y < H; y++) {
+    let n = 0;
+    let first = -1;
+    for (let x = 0; x < W; x++) if (grid[y * W + x] === UNKNOWN) { n++; if (first < 0) first = y * W + x; }
+    if (n > 0 && n < bestCount) { bestCount = n; best = first; }
+  }
+  for (let x = 0; x < W; x++) {
+    let n = 0;
+    let first = -1;
+    for (let y = 0; y < H; y++) if (grid[y * W + x] === UNKNOWN) { n++; if (first < 0) first = y * W + x; }
+    if (n > 0 && n < bestCount) { bestCount = n; best = first; }
+  }
+  return best;
+}
+
+// Depth-first search with probing at every node: settle each node by
+// probing (which mutates the grid with every forced cell), then branch on
+// the most constrained line's first unknown cell, FILLED first, then
+// EMPTY. `workBudget` caps the TOTAL line solves of the whole search, so
+// the run time is bounded by a fixed work count, never the clock.
+// Returns {grid} on success, {} when the budget runs out or the tree is
+// exhausted without a solution.
+function solveExact(puzzle, workBudget) {
+  const { width: W, height: H } = puzzle;
+  let used = 0;
+  let out = false;
+  const visit = (grid) => {
+    if (out) return null;
+    const pr = probe(puzzle, grid, workBudget - used);
+    used += pr.work;
+    if (used > workBudget) { out = true; return null; }
+    if (pr.status === 'contradiction') return null;
+    if (pr.status === 'solved') return grid;
+    const cell = branchCell(puzzle, grid);
+    if (cell < 0) return null;
     for (const v of [FILLED, EMPTY]) {
-      if (state.nodesLeft <= 0) return null;
-      const child = g.slice();
-      child[best.cell] = v;
-      const r = dfs(child, depth + 1);
+      const g = grid.slice();
+      g[cell] = v;
+      const r = visit(g);
       if (r) return r;
+      if (out) return null;
     }
     return null;
   };
-  const solved = dfs(new Int8Array(W * H), 0);
-  return { grid: solved, nodesUsed: nodeBudget - state.nodesLeft };
+  const solved = visit(new Int8Array(W * H));
+  return solved ? { grid: solved } : {};
 }
 
 // ---------------------------------------------------------------------------
@@ -725,7 +706,11 @@ function firstPlacement(clue, L) {
 //   ROW_SAMPLES    placements sampled per row in the row DFS
 //   ROW_NODES      placement attempts per row-DFS restart
 //   ROW_RESTARTS   seeded restarts of the row DFS per instance
-//   EXACT_NODES    DFS nodes for small instances the row DFS missed
+//   SEARCH_WORK    total line solves the probed exact search may spend
+//                  per instance (observed need <= ~104k on the 40-50 tier)
+//   EXACT_MAX_CELLS  largest instance (cells) the probed exact search
+//                  runs on (covers the 40-50 tier; the 60-70 tier is
+//                  skipped - measured probing finds ~nothing there)
 const ROW_SAMPLES = 40;
 const ROW_NODES = 10000;
 const ROW_RESTARTS = 10;
@@ -734,9 +719,8 @@ const ROW_RESTARTS = 10;
 const ROW_SAMPLES_BIG = 24;
 const ROW_NODES_BIG = 2000;
 const ROW_RESTARTS_BIG = 5;
-const EXACT_NODES = 500;
-const PROBE_TRIALS = 200;
-const EXACT_MAX_CELLS = 2000;
+const SEARCH_WORK = 120000;
+const EXACT_MAX_CELLS = 2500;
 
 function solveInstance(puzzle) {
   const { width: W, height: H } = puzzle;
@@ -760,10 +744,15 @@ function solveInstance(puzzle) {
     for (let i = 0; i < cells; i++) out[i] = rd.grid[i] === 1 ? FILLED : EMPTY;
     if (verifyGrid(puzzle, out)) return { grid: out, solved: true, method: 'rowdfs', restart: rd.restart };
   }
-  // 3. Bounded exact DFS as a fallback for small instances.
+  // 3. Probed exact DFS for instances up to 40-50 size. Full probing
+  // collapses that tier (practice i005: 1874 -> 26 unknowns; all four
+  // fresh 40-50 instances solved the same way), while line solving alone
+  // leaves ~99% unknown. Skipped for the 60-70 tier: measured probing
+  // finds ~nothing there (i007: 4024 -> 4023 unknowns) and would only
+  // burn the time budget.
   if (cells <= EXACT_MAX_CELLS) {
-    const ex = solveExact(puzzle, EXACT_NODES, PROBE_TRIALS);
-    if (ex.grid) return { grid: ex.grid, solved: true, method: 'exact' };
+    const ex = solveExact(puzzle, SEARCH_WORK);
+    if (ex.grid && verifyGrid(puzzle, ex.grid)) return { grid: ex.grid, solved: true, method: 'exact' };
   }
   // 4. Best-effort fallback: leftmost valid placement per row, so the
   // answer is always in valid format (rows satisfy their clues).
